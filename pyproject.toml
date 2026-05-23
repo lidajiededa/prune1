@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-layer-pruner"
+version = "0.1.0"
+description = "Structured decoder-layer pruning utilities for Qwen3 dense and MoE models."
+requires-python = ">=3.9"
+dependencies = [
+  "accelerate>=0.30.0",
+  "peft>=0.11.0",
+  "safetensors>=0.4.3",
+  "torch>=2.1.0",
+  "tqdm>=4.66.0",
+  "transformers>=4.51.0",
+]
+
+[project.optional-dependencies]
+data = ["datasets>=2.19.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+qwen-layer-prune = "qwen_pruner.cli:main"
+qwen-build-kd-cache = "qwen_pruner.distill.build_topk_cache:main"
+qwen-finalize-kd-cache = "qwen_pruner.distill.finalize_topk_cache:main"
+qwen-train-kd = "qwen_pruner.distill.train_topk_distill:main"
+qwen-validate-kd-cache = "qwen_pruner.distill.validate_topk_cache:main"
+qwen-validate-pruned-model = "qwen_pruner.validate_pruned_model:main"
+
+[tool.setuptools.packages.find]
+include = ["qwen_pruner*"]
