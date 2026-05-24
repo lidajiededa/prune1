@@ -12,7 +12,6 @@ env/
 output/
 outputs/
 checkpoints/
-data/
 logs/
 
 *.safetensors
