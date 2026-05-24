@@ -75,7 +75,7 @@ def main() -> None:
         input_device = input_embedding_device(teacher)
         encoded = {key: value.to(input_device) for key, value in encoded.items()}
         with torch.inference_mode():
-            logits = teacher(**encoded, use_cache=False, return_dict=True).logits[0, :-1, :].float()
+            logits = teacher(**encoded, use_cache=False, return_dict=True).logits[0, :-1, :]
             topk = torch.topk(logits, k=args.top_k, dim=-1)
 
         sample = {

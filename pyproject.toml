@@ -23,10 +23,12 @@ dev = ["pytest>=8.0.0"]
 [project.scripts]
 qwen-layer-prune = "qwen_pruner.cli:main"
 qwen-build-kd-cache = "qwen_pruner.distill.build_topk_cache:main"
+qwen-build-kd-cache-vllm = "qwen_pruner.distill.build_topk_cache_vllm:main"
 qwen-finalize-kd-cache = "qwen_pruner.distill.finalize_topk_cache:main"
 qwen-train-kd = "qwen_pruner.distill.train_topk_distill:main"
 qwen-validate-kd-cache = "qwen_pruner.distill.validate_topk_cache:main"
 qwen-validate-pruned-model = "qwen_pruner.validate_pruned_model:main"
+qwen-check-npu-env = "qwen_pruner.check_npu_env:main"
 
 [tool.setuptools.packages.find]
 include = ["qwen_pruner*"]

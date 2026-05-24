@@ -25,6 +25,94 @@ export HCCL_CONNECT_TIMEOUT=7200
 export TOKENIZERS_PARALLELISM=false
 ```
 
+### NPU 环境自检
+
+正式跑 30B 前，先做 8 卡 NPU/HCCL 自检：
+
+```bash
+bash scripts/check_npu_8npu.sh
+```
+
+如果还要检查 vLLM/vLLM-Ascend 是否可 import：
+
+```bash
+CHECK_VLLM=1 bash scripts/check_npu_8npu.sh
+```
+
+期望每个 rank 输出里包含：
+
+```json
+{
+  "npu_available": true,
+  "npu_device_count": 8,
+  "checks": {
+    "torch_npu_import": "ok",
+    "npu_basic_tensor": "ok",
+    "hccl_process_group": "ok"
+  },
+  "status": "ok"
+}
+```
+
+如果这里失败，先不要跑剪枝或蒸馏；优先检查 CANN、`torch-npu`、HCCL 网络和 `ASCEND_RT_VISIBLE_DEVICES`。
+
+### 建议的真机 smoke test 顺序
+
+1. NPU/HCCL 自检：
+
+```bash
+bash scripts/check_npu_8npu.sh
+```
+
+2. 小样本剪枝 smoke test：
+
+```bash
+python -m qwen_pruner.cli \
+  --model Qwen/Qwen3-30B-A3B \
+  --calibration-file data/calib.jsonl \
+  --output output/prune-smoke \
+  --method contiguous \
+  --prune-count 1 \
+  --max-samples 2 \
+  --seq-len 256 \
+  --device npu \
+  --device-map auto \
+  --dtype bf16 \
+  --trust-remote-code
+```
+
+3. 小样本 cache smoke test：
+
+```bash
+MAX_SAMPLES=4 SEQ_LEN=256 TOP_K=8 \
+bash scripts/build_kd_cache_8npu.sh \
+  Qwen/Qwen3-30B-A3B \
+  data/sft.jsonl \
+  output/kd-cache-smoke
+```
+
+4. cache 校验：
+
+```bash
+python -m qwen_pruner.distill.validate_topk_cache \
+  --cache-dir output/kd-cache-smoke \
+  --max-files -1
+```
+
+5. 训练 smoke test：
+
+```bash
+NUM_EPOCHS=1 \
+GRADIENT_ACCUMULATION_STEPS=2 \
+SAVE_STEPS=1 \
+bash scripts/train_kd_8npu.sh \
+  output/prune-smoke \
+  output/kd-cache-smoke \
+  output/kd-train-smoke
+```
+
+这些 smoke test 都通过后，再放大到正式的 `SEQ_LEN=2048`、`TOP_K=64`、剪 8 层和 50k 蒸馏数据。
+
 ## 数据集格式
 
 剪枝校准和知识蒸馏都可以使用 JSONL/JSON/CSV/TXT。推荐使用 JSONL，每一行是一条样本。
@@ -290,6 +378,62 @@ bash scripts/build_kd_cache_parallel_8npu.sh ...
 ```
 
 但 30B-A3B teacher 通常不建议少于 4 卡一个实例，除非你使用更低精度 checkpoint 或确认显存充足。
+
+### 当前离线缓存实现原理
+
+默认脚本 `scripts/build_kd_cache_8npu.sh` 使用 Transformers 直接加载 teacher：
+
+```text
+AutoModelForCausalLM.from_pretrained(...)
+teacher(**encoded, use_cache=False).logits
+torch.topk(logits[:, :-1, :], k=TOP_K)
+```
+
+每条样本会保存为一个 `.pt` 文件，字段包括：
+
+```text
+input_ids      int32   [SEQ_LEN]
+attention_mask uint8   [SEQ_LEN]
+labels         int64   [SEQ_LEN]
+topk_indices   int32   [SEQ_LEN - 1, TOP_K]
+topk_logits    fp16    [SEQ_LEN - 1, TOP_K]
+kd_mask        bool    [SEQ_LEN - 1]
+```
+
+后续训练只读取这些 top-k teacher 信息，不再加载 teacher。
+
+### 使用 vLLM-Ascend 构建缓存
+
+如果你的环境已经能用 vLLM-Ascend 拉起剪枝前 teacher，也可以用 vLLM prompt logprobs 来构建同样格式的蒸馏缓存：
+
+```bash
+MAX_SAMPLES=50000 \
+SEQ_LEN=2048 \
+TOP_K=64 \
+VLLM_BATCH_SIZE=8 \
+TENSOR_PARALLEL_SIZE=8 \
+bash scripts/build_kd_cache_vllm_ascend_8npu.sh \
+  Qwen/Qwen3-30B-A3B \
+  data/sft.jsonl \
+  output/kd-cache-qwen3-30b-a3b-top64-vllm
+```
+
+vLLM 返回的是 prompt token 的 top logprobs，不是 raw logits。对当前 top-k KL 蒸馏来说可以直接使用，因为同一 token position 的 `log_softmax` 常数项在 top-k 内重新 softmax 时会抵消。训练脚本不需要修改，仍然读取同样的 cache 格式。
+
+构建完成后同样先校验：
+
+```bash
+python -m qwen_pruner.distill.validate_topk_cache \
+  --cache-dir output/kd-cache-qwen3-30b-a3b-top64-vllm \
+  --max-files 128
+```
+
+注意：
+
+- 需要 vLLM/vLLM-Ascend 版本支持 `prompt_logprobs`。
+- `prompt_logprobs` 对齐的是 prompt 中第 `i` 个 token 在前文条件下的 logprob；脚本会转换为 `[SEQ_LEN - 1, TOP_K]` 的 next-token 蒸馏格式。
+- 如果 vLLM-Ascend 的某个版本不支持 prompt logprobs，脚本会在 `llm.generate` 阶段失败；这时回退到 Transformers cache builder。
+- vLLM 路径更适合 teacher inference 已经被 vLLM 优化得很好的环境；如果 prompt logprobs 后端实现较慢，速度未必一定快于 Transformers。
 
 ### 训练前校验缓存
 
